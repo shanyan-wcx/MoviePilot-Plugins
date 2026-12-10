@@ -26,7 +26,7 @@ from app.sdk.network import RequestUtils
 from app.sdk.media import normalize_media_source, resolve_media_identity
 
 
-from .genres import GENRE_OPTIONS, selected_genres, media_genres, raw_genres, matches_genres
+from .genres import GENRE_OPTIONS, selected_genres, media_genres, raw_genres, matches_genres, blacklist_hits, source_genres
 
 
 class MaoyanRankPlus(_PluginBase):
@@ -46,11 +46,11 @@ class MaoyanRankPlus(_PluginBase):
     # 插件名称
     plugin_name = "猫眼榜单订阅 Plus"
     # 插件描述
-    plugin_desc = "监控猫眼榜单，支持按题材/风格筛选后自动添加订阅。"
+    plugin_desc = "监控猫眼榜单，支持题材白名单/黑名单及 TMDB、豆瓣联合筛选。"
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/baozaodetudou/MoviePilot-Plugins/main/icons/maoyan.jpg"
     # 插件版本
-    plugin_version = "4.2.0"
+    plugin_version = "4.3.0"
     # 插件作者
     plugin_author = "shanyan-wcx（基于逗猫原版）"
     # 作者主页
@@ -77,6 +77,7 @@ class MaoyanRankPlus(_PluginBase):
 
     _num = 10
     _genres = None
+    _genre_blacklist = None
     _douban_genres = True
     _all_enabled: bool = False
     _all_num = 10
@@ -97,6 +98,7 @@ class MaoyanRankPlus(_PluginBase):
         # 独立的筛选配置，旧配置未包含该字段时维持原行为。
         config = config or {}
         self._genres = config.get("genres") or []
+        self._genre_blacklist = config.get("genre_blacklist") or []
         self._douban_genres = config.get("douban_genres", True)
         if config:
             self._enabled = config.get("enabled")
@@ -355,13 +357,13 @@ class MaoyanRankPlus(_PluginBase):
                                     'component': 'VCombobox',
                                     'props': {
                                         'model': 'genres',
-                                        'label': '题材 / 风格（任一匹配）',
+                                        'label': '题材白名单（任一匹配）',
                                         'items': GENRE_OPTIONS,
                                         'multiple': True,
                                         'chips': True,
                                         'closable-chips': True,
                                         'clearable': True,
-                                        'hint': '留空不限；可输入自定义题材后按回车。仅筛选所选榜单前 N 名。',
+                                        'hint': '留空不限；命中任一题材即可入选，但黑名单优先。可自定义题材。',
                                         'persistent-hint': True,
                                     }
                                 }]
@@ -373,13 +375,34 @@ class MaoyanRankPlus(_PluginBase):
                                     'component': 'VSwitch',
                                     'props': {
                                         'model': 'douban_genres',
-                                        'label': '豆瓣补充题材',
-                                        'hint': '原元数据未命中时尝试匹配豆瓣题材',
+                                        'label': 'TMDB + 豆瓣联合题材',
+                                        'hint': '开启时补查缺失来源，即使已命中白名单。',
                                         'persistent-hint': True,
                                     }
                                 }]
                             }
                         ]
+                    },
+                    {
+                        'component': 'VRow',
+                        'content': [{
+                            'component': 'VCol',
+                            'props': {'cols': 12},
+                            'content': [{
+                                'component': 'VCombobox',
+                                'props': {
+                                    'model': 'genre_blacklist',
+                                    'label': '题材黑名单（任一排除）',
+                                    'items': GENRE_OPTIONS,
+                                    'multiple': True,
+                                    'chips': True,
+                                    'closable-chips': True,
+                                    'clearable': True,
+                                    'hint': '命中任一明确黑名单题材即跳过；留空不排除。可自定义题材。',
+                                    'persistent-hint': True,
+                                }
+                            }]
+                        }]
                     },
                     {
                         'component': 'VRow',
@@ -653,6 +676,7 @@ class MaoyanRankPlus(_PluginBase):
             "type": ['movie', 'web-heat', 'web-tv', 'zongyi', 'web-movie'],
             "num": 10,
             "genres": [],
+            "genre_blacklist": [],
             "douban_genres": True,
             "all_enabled": False,
             "tx_enabled": False,
@@ -963,6 +987,7 @@ class MaoyanRankPlus(_PluginBase):
             "type": self._type,
             "num": self._num,
             "genres": self._genres,
+            "genre_blacklist": self._genre_blacklist,
             "douban_genres": self._douban_genres,
             "all_enabled": self._all_enabled,
             "tx_enabled": self._tx_enabled,
@@ -1153,40 +1178,59 @@ class MaoyanRankPlus(_PluginBase):
                 logger.error(f"猫眼{mtype.value}条目 {title} 处理失败，继续处理下一条：{e}")
 
     def __genre_allowed(self, mediainfo: MediaInfo, meta: MetaInfo, mtype: MediaType) -> bool:
-        """只使用明确的题材元数据；未知题材且未匹配时不订阅。"""
+        """合并明确题材；先排除黑名单，再匹配白名单，不改变订阅身份。"""
         selected = selected_genres(self._genres)
-        if not selected:
-            return True
-        actual = media_genres(mediainfo)
-        if matches_genres(selected, actual):
+        excluded = selected_genres(self._genre_blacklist)
+        if not selected and not excluded:
             return True
 
-        # TMDB 的 TV 风格没有独立的爱情分类；使用宿主的豆瓣匹配能力补充。
-        # 不更改原先识别的 MediaInfo 或订阅身份，也不对未知作品猜测题材。
+        actual = media_genres(mediainfo)
         if self._douban_genres:
-            try:
-                doubanid = getattr(mediainfo, "douban_id", None)
-                existing = getattr(mediainfo, "douban_info", None)
-                if not raw_genres(existing):
+            year = getattr(mediainfo, "year", None)
+            imdbid = getattr(mediainfo, "imdb_id", None)
+            # 白名单已命中也须补查另一来源，避免漏掉黑名单题材。
+            if not source_genres(mediainfo, "douban"):
+                try:
+                    doubanid = getattr(mediainfo, "douban_id", None)
                     if doubanid:
                         info = self.chain.douban_info(doubanid=str(doubanid), mtype=mtype)
-                    elif getattr(mediainfo, "imdb_id", None) or getattr(mediainfo, "year", None):
+                    elif imdbid or year:
                         info = self.chain.match_doubaninfo(
-                            name=mediainfo.title,
-                            imdbid=getattr(mediainfo, "imdb_id", None),
-                            mtype=mtype,
-                            year=str(mediainfo.year) if mediainfo.year else None,
-                            season=meta.begin_season,
+                            name=mediainfo.title, imdbid=imdbid, mtype=mtype,
+                            year=str(year) if year else None, season=meta.begin_season,
                         )
                     else:
                         info = None
                     actual.update(raw_genres(info))
-            except Exception as err:
-                logger.warning(f"猫眼题材：{mediainfo.title} 豆瓣补充失败：{err}")
+                except Exception as err:
+                    logger.warning(f"猫眼题材：{mediainfo.title} 豆瓣补充失败：{err}")
+
+            if not source_genres(mediainfo, "tmdb"):
+                try:
+                    tmdbid = getattr(mediainfo, "tmdb_id", None)
+                    if tmdbid:
+                        # 使用剧集级题材，季详情通常没有 genres。
+                        info = self.chain.tmdb_info(tmdbid=int(tmdbid), mtype=mtype)
+                    elif imdbid or year:
+                        info = self.chain.match_tmdbinfo(
+                            name=mediainfo.title, mtype=mtype,
+                            year=str(year) if year else None,
+                            season=meta.begin_season, imdbid=imdbid,
+                        )
+                    else:
+                        info = None
+                    actual.update(raw_genres(info, tmdb=True))
+                except Exception as err:
+                    logger.warning(f"猫眼题材：{mediainfo.title} TMDB 补充失败：{err}")
+
+        blocked = blacklist_hits(excluded, actual)
+        if blocked:
+            logger.info(f"猫眼题材：{mediainfo.title} 跳过，命中黑名单 {sorted(blocked)}，实际 {sorted(actual)}")
+            return False
         if matches_genres(selected, actual):
-            logger.info(f"猫眼题材：{mediainfo.title} 命中 {sorted(actual)}")
+            logger.info(f"猫眼题材：{mediainfo.title} 通过筛选，实际 {sorted(actual) or ['未知']}")
             return True
-        logger.info(f"猫眼题材：{mediainfo.title} 跳过，实际 {sorted(actual) or ['未知']}，要求 {sorted(selected)}")
+        logger.info(f"猫眼题材：{mediainfo.title} 跳过，实际 {sorted(actual) or ['未知']}，白名单 {sorted(selected)}")
         return False
 
     @staticmethod

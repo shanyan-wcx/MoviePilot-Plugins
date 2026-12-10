@@ -55,14 +55,17 @@ def media(title, genres=None, **kwargs):
     return SimpleNamespace(**values)
 
 
-def plugin_for(cls, selected, recognized, douban=None):
+def plugin_for(cls, selected, recognized, douban=None, blacklist=None, tmdb=None):
     p = cls()
     p._genres = selected
+    p._genre_blacklist = blacklist or []
     p._douban_genres = True
     p.chain = Mock()
     p.chain.recognize_media.side_effect = lambda meta, **_: recognized.get(meta.name)
     p.chain.douban_info.return_value = douban
     p.chain.match_doubaninfo.return_value = douban
+    p.chain.tmdb_info.return_value = tmdb
+    p.chain.match_tmdbinfo.return_value = tmdb
     p.downloadchain = Mock()
     p.downloadchain.get_no_exists_info.return_value = (False, {})
     p.subscribechain = Mock()
@@ -130,6 +133,84 @@ class GenreTests(unittest.TestCase):
                 p.chain.match_doubaninfo.assert_called_once()
                 p.subscribechain.add.assert_called_once()
 
+    def test_blacklist_overrides_whitelist_across_sources(self):
+        for version in ("v2", "v3"):
+            with self.subTest(version=version):
+                _, cls = load_implementation(version)
+                p = plugin_for(cls, ["剧情", "爱情"], {
+                    "A": media("A", ["剧情"], douban_id="456"),
+                }, douban={"genres": ["犯罪"]}, blacklist=["犯罪"])
+                history = []
+                p.set_sub(rank("A"), history, MediaType.TV)
+                p.chain.douban_info.assert_called_once_with(doubanid="456", mtype=MediaType.TV)
+                p.chain.tmdb_info.assert_not_called()
+                p.subscribechain.add.assert_not_called()
+                p.downloadchain.get_no_exists_info.assert_not_called()
+                self.assertEqual(history, [])
+
+    def test_tmdb_enrichment_of_douban_media(self):
+        for version in ("v2", "v3"):
+            with self.subTest(version=version):
+                _, cls = load_implementation(version)
+                a = media("A", ["爱情"], media_source=SimpleNamespace(value="douban"),
+                          douban_id="456", douban_info={"genres": ["爱情"]})
+                p = plugin_for(cls, ["爱情"], {"A": a}, blacklist=["犯罪"],
+                               tmdb={"genre_ids": [80, 18]})
+                p.set_sub(rank("A"), [], MediaType.TV)
+                p.chain.tmdb_info.assert_called_once_with(tmdbid=123, mtype=MediaType.TV)
+                p.chain.douban_info.assert_not_called()
+                p.subscribechain.add.assert_not_called()
+                self.assertEqual(a.genres, ["爱情"])
+                a.tmdb_id = None
+                p.set_sub(rank("A"), [], MediaType.TV)
+                p.chain.match_tmdbinfo.assert_called_once()
+                p.subscribechain.add.assert_not_called()
+
+    def test_blacklist_only_and_overlaps_and_composites(self):
+        for version in ("v2", "v3"):
+            with self.subTest(version=version):
+                g, cls = load_implementation(version)
+                self.assertEqual(g.blacklist_hits({"科幻"}, {"科幻奇幻"}), set())
+                self.assertEqual(g.blacklist_hits({"科幻"}, {"科幻奇幻", "科幻"}), {"科幻"})
+                self.assertEqual(g.blacklist_hits({"科幻", "奇幻"}, {"科幻奇幻"}), {"科幻奇幻"})
+                self.assertEqual(g.blacklist_hits({"科幻奇幻"}, {"科幻奇幻"}), {"科幻奇幻"})
+                p = plugin_for(cls, [], {"A": media("A", ["剧情"]),
+                                         "B": media("B", ["犯罪"]),
+                                         "C": media("C", [])}, blacklist=["crime"])
+                p._douban_genres = False
+                p.set_sub(rank("A", "B", "C"), [], MediaType.TV)
+                self.assertEqual([c.kwargs["title"] for c in p.subscribechain.add.call_args_list],
+                                 ["A", "C"])
+                p._genres = ["剧情"]
+                p._genre_blacklist = ["剧情"]
+                p.subscribechain.add.reset_mock()
+                p.set_sub(rank("A"), [], MediaType.TV)
+                p.subscribechain.add.assert_not_called()
+
+    def test_combines_existing_sources_without_extra_queries(self):
+        for version in ("v2", "v3"):
+            with self.subTest(version=version):
+                _, cls = load_implementation(version)
+                a = media("A", ["Drama"], tmdb_info={"genre_ids": [18]},
+                          douban_info={"genres": ["古装", "爱情"]})
+                p = plugin_for(cls, ["爱情"], {"A": a}, blacklist=["犯罪"])
+                p.set_sub(rank("A"), [], MediaType.TV)
+                p.subscribechain.add.assert_called_once()
+                p.chain.douban_info.assert_not_called()
+                p.chain.match_doubaninfo.assert_not_called()
+                p.chain.tmdb_info.assert_not_called()
+                p.chain.match_tmdbinfo.assert_not_called()
+
+    def test_source_failure_uses_available_metadata(self):
+        for version in ("v2", "v3"):
+            with self.subTest(version=version):
+                _, cls = load_implementation(version)
+                p = plugin_for(cls, ["剧情"], {"A": media("A", ["剧情"])}, blacklist=["犯罪"])
+                p.chain.match_doubaninfo.side_effect = RuntimeError("network error")
+                with self.assertLogs("test", "WARNING"):
+                    p.set_sub(rank("A"), [], MediaType.TV)
+                p.subscribechain.add.assert_called_once()
+
     def test_empty_filter_preserves_behavior(self):
         for version in ("v2", "v3"):
             _, cls = load_implementation(version)
@@ -138,14 +219,18 @@ class GenreTests(unittest.TestCase):
             p.subscribechain.add.assert_called_once()
             p.chain.douban_info.assert_not_called()
             p.chain.match_doubaninfo.assert_not_called()
+            p.chain.tmdb_info.assert_not_called()
+            p.chain.match_tmdbinfo.assert_not_called()
 
     def test_config_and_market_contract(self):
         for version in ("v2", "v3"):
             _, cls = load_implementation(version)
             form, defaults = cls().get_form()
             self.assertEqual(defaults["genres"], [])
+            self.assertEqual(defaults["genre_blacklist"], [])
             self.assertTrue(defaults["douban_genres"])
             self.assertIn('"model": "genres"', json.dumps(form, ensure_ascii=False))
+            self.assertIn('"model": "genre_blacklist"', json.dumps(form, ensure_ascii=False))
             self.assertIn('"model": "douban_genres"', json.dumps(form, ensure_ascii=False))
             index = json.loads((ROOT / f"package.{version}.json").read_text())["MaoyanRankPlus"]
             tree = ast.parse((ROOT / f"plugins.{version}/maoyanrankplus/__init__.py").read_text())

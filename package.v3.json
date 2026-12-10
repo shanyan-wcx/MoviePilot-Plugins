@@ -1,8 +1,8 @@
 {
   "MaoyanRankPlus": {
     "name": "猫眼榜单订阅 Plus",
-    "description": "监控猫眼榜单，支持按题材/风格筛选后自动添加订阅。",
-    "version": "4.2.0",
+    "description": "监控猫眼榜单，支持题材白名单/黑名单及 TMDB、豆瓣联合筛选。",
+    "version": "4.3.0",
     "icon": "https://raw.githubusercontent.com/baozaodetudou/MoviePilot-Plugins/main/icons/maoyan.jpg",
     "color": "#fefefe",
     "author": "shanyan-wcx（基于逗猫原版）",
@@ -11,6 +11,7 @@
     "system_version": ">=3.0.0",
     "plugin_readme": "https://github.com/shanyan-wcx/MoviePilot-Plugins/blob/main/README.md",
     "history": {
+      "v4.3.0": "新增题材黑名单（优先排除）、TMDB 与豆瓣双向补查和合并题材筛选。",
       "v4.2.0": "基于官方 4.1.4，新增多选/自定义题材过滤、豆瓣补充题材。"
     }
   }

@@ -116,3 +116,30 @@ def expanded_genres(values):
 def matches_genres(selected, actual):
     """OR among the selected genres; empty configuration remains unrestricted."""
     return not selected or bool(set(selected) & expanded_genres(actual))
+
+def source_genres(media, provider):
+    """Return genres already known to belong to the requested provider."""
+    source = getattr(media, "media_source", None)
+    source = getattr(source, "value", source)
+    source = "tmdb" if source == "themoviedb" else source
+    values = raw_genres(getattr(media, f"{provider}_info", None), tmdb=provider == "tmdb")
+    if source == provider:
+        values.update(_tokens(getattr(media, "genres", None)))
+    if provider == "tmdb" and (source == "tmdb" or (not source and getattr(media, "tmdb_id", None))):
+        values.update(_tmdb_ids(getattr(media, "genre_ids", None)))
+    return values
+
+
+def blacklist_hits(excluded, actual):
+    """Do not infer a forbidden individual genre from an ambiguous TMDB composite.
+
+    If all of a composite's components are excluded, the composite is blocked.
+    An explicit genre from either provider always takes priority.
+    """
+    excluded = set(excluded)
+    hits = excluded & set(actual)
+    for genre in actual:
+        components = COMPOSITES.get(genre)
+        if components and components <= excluded:
+            hits.add(genre)
+    return hits
