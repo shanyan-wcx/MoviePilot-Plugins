@@ -49,7 +49,7 @@ class MaoyanRankPlus(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/baozaodetudou/MoviePilot-Plugins/main/icons/maoyan.jpg"
     # 插件版本
-    plugin_version = "3.9.1"
+    plugin_version = "3.10.0"
     # 插件作者
     plugin_author = "shanyan-wcx（基于逗猫原版）"
     # 作者主页
@@ -71,6 +71,7 @@ class MaoyanRankPlus(_PluginBase):
     _onlyonce = False
     _cron = ""
     _clear = False
+    _import_original_history = False
     # type细分 movie: 电影 web-heat 电视榜单 web-tv 网剧 zongyi 综艺  web-movie 网络电影
     _type = ['movie', 'web-heat', 'web-tv', 'zongyi', 'web-movie']
 
@@ -100,6 +101,7 @@ class MaoyanRankPlus(_PluginBase):
         self._genres = config.get("genres") or []
         self._genre_blacklist = config.get("genre_blacklist") or []
         self._min_year = config.get("min_year", "")
+        self._import_original_history = bool(config.get("import_original_history", False))
         self._douban_genres = config.get("douban_genres", True)
         if config:
             self._enabled = config.get("enabled")
@@ -125,13 +127,8 @@ class MaoyanRankPlus(_PluginBase):
         # 停止现有任务
         self.stop_service()
 
-        # 启动服务
-        # 清理插件历史
-        if self._clear:
-            self.del_data(key="history")
-            self._clear = False
-            self.__update_config()
-            logger.info("历史清理完成")
+        # 历史操作在停止旧任务后进行，且无需启用周期订阅。
+        self.__apply_history_actions()
 
         if self._enabled or self._onlyonce:
             self._scheduler = BackgroundScheduler(timezone=settings.TZ)
@@ -166,6 +163,98 @@ class MaoyanRankPlus(_PluginBase):
                 # 启动服务
                 self._scheduler.print_jobs()
                 self._scheduler.start()
+
+    @staticmethod
+    def __history_unique(value) -> str | None:
+        """原版和 Plus 的榜单去重标识使用相同内容，仅前缀不同。"""
+        if not isinstance(value, str) or not value.strip():
+            return None
+        if value.startswith("maoyanrank: "):
+            return "maoyanrankplus: " + value[len("maoyanrank: "):]
+        return value
+
+    @staticmethod
+    def __legacy_history_key(item) -> tuple:
+        """兼容无 unique 的极旧记录及 V2/V3 媒体身份格式。"""
+        source = item.get("media_source")
+        media_id = item.get("media_id")
+        if source in ("tmdb", "themoviedb"):
+            source = "tmdb"
+        elif not source and item.get("tmdbid"):
+            source, media_id = "tmdb", item.get("tmdbid")
+        # 保留类型、名称、年份和历史时间，避免仅凭媒体 ID 合并不同季。
+        return tuple(str(value or "") for value in (
+            item.get("type"), item.get("title"), item.get("year"), item.get("time"), source, media_id
+        ))
+
+    @classmethod
+    def __merge_original_history(cls, existing, original):
+        """保留 Plus 现有记录，复制原版有效记录并按榜单唯一标识去重。"""
+        if not isinstance(existing, list) or not isinstance(original, list):
+            raise ValueError("历史记录格式不是列表")
+        merged = list(existing)
+        seen = {cls.__history_unique(item.get("unique"))
+                for item in existing if isinstance(item, dict)}
+        seen.discard(None)
+        legacy_seen = {cls.__legacy_history_key(item) for item in existing if isinstance(item, dict)}
+        added = skipped = invalid = 0
+        for item in original:
+            if not isinstance(item, dict) or not isinstance(item.get("title"), str) or not item["title"].strip():
+                invalid += 1
+                continue
+            record = dict(item)
+            # 兼容统一媒体身份格式中的 TMDB 记录，供 V2 历史页显示。
+            if not record.get("tmdbid") and record.get("media_source") in ("tmdb", "themoviedb"):
+                record["tmdbid"] = record.get("media_id")
+            unique = cls.__history_unique(record.get("unique"))
+            if unique:
+                record["unique"] = unique
+                if unique in seen:
+                    skipped += 1
+                    continue
+            elif cls.__legacy_history_key(record) in legacy_seen:
+                # 只对缺少 unique 的极旧记录使用完整历史身份兜底。
+                skipped += 1
+                continue
+            merged.append(record)
+            legacy_seen.add(cls.__legacy_history_key(record))
+            if unique:
+                seen.add(unique)
+            added += 1
+        return merged, added, skipped, invalid
+
+    def __import_history_once(self):
+        """通过宿主插件数据接口读取原版；只写入 Plus 自己的历史。"""
+        original = self.get_data("history", plugin_id="MaoyanRank")
+        if original is None or original == []:
+            logger.info("猫眼历史导入：原版暂无历史记录")
+            return
+        existing = self.get_data("history")
+        if existing is None:
+            existing = []
+        merged, added, skipped, invalid = self.__merge_original_history(existing, original)
+        if added:
+            self.save_data("history", merged)
+        logger.info(f"猫眼历史导入：新增 {added} 条，重复 {skipped} 条，无效 {invalid} 条")
+
+    def __apply_history_actions(self):
+        """一次性导入与清理互斥；同时选择时保留记录并执行导入。"""
+        if self._import_original_history:
+            try:
+                if self._clear:
+                    self._clear = False
+                    logger.warning("猫眼历史导入：同时选择了清理历史，已取消清理以保留现有记录")
+                self.__import_history_once()
+            except Exception as err:
+                logger.error(f"猫眼历史导入失败：{err}")
+            finally:
+                self._import_original_history = False
+                self.__update_config()
+        elif self._clear:
+            self.del_data(key="history")
+            self._clear = False
+            self.__update_config()
+            logger.info("历史清理完成")
 
     def get_state(self) -> bool:
         """返回插件启用状态。"""
@@ -261,6 +350,22 @@ class MaoyanRankPlus(_PluginBase):
                                 ]
                             }
                         ]
+                    },
+                    {
+                        'component': 'VRow',
+                        'content': [{
+                            'component': 'VCol',
+                            'props': {'cols': 12},
+                            'content': [{
+                                'component': 'VSwitch',
+                                'props': {
+                                    'model': 'import_original_history',
+                                    'label': '导入原版猫眼榜单订阅历史',
+                                    'hint': '保存后一次性合并、去重；保留原版和 Plus 历史，不新增实际订阅。请勿同时清理历史。',
+                                    'persistent-hint': True,
+                                }
+                            }]
+                        }]
                     },
                     {
                         'component': 'VRow',
@@ -668,6 +773,7 @@ class MaoyanRankPlus(_PluginBase):
             "onlyonce": False,
             "cron": "",
             "clear": False,
+            "import_original_history": False,
             "type": ['movie', 'web-heat', 'web-tv', 'zongyi', 'web-movie'],
             "num": 10,
             "genres": [],
@@ -974,6 +1080,7 @@ class MaoyanRankPlus(_PluginBase):
             "enabled": self._enabled,
             "cron": self._cron,
             "clear": self._clear,
+            "import_original_history": self._import_original_history,
             "onlyonce": self._onlyonce,
             "type": self._type,
             "num": self._num,
@@ -1127,7 +1234,8 @@ class MaoyanRankPlus(_PluginBase):
                 meta.year = year
                 unique_flag = f"maoyanrankplus: {mtype}_{title}_{year}"
                 # 检查是否已处理过
-                if unique_flag in [h.get("unique") for h in history]:
+                if any(self.__history_unique(h.get("unique")) == unique_flag
+                       for h in history if isinstance(h, dict)):
                     continue
                 # 匹配媒体信息
                 mediainfo: MediaInfo = self.chain.recognize_media(meta=meta, mtype=mtype, cache=False)

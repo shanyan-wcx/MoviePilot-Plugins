@@ -37,7 +37,9 @@ def load_implementation(version):
     tree = ast.parse((folder / "__init__.py").read_text())
     node = next(n for n in tree.body if isinstance(n, ast.ClassDef))
     method_names = {"get_form", "set_sub", "__genre_allowed", "__release_year", "__update_config",
-                    "__parse_year", "__resolve_min_year"}
+                    "__parse_year", "__resolve_min_year", "__history_unique", "__legacy_history_key",
+                    "__merge_original_history", "__import_history_once", "__apply_history_actions",
+                    "__migrate_history_identity"}
     node.body = [n for n in node.body if isinstance(n, ast.FunctionDef) and n.name in method_names]
     node.bases = []
     module = ast.Module(body=[node], type_ignores=[])
@@ -292,6 +294,107 @@ class GenreTests(unittest.TestCase):
                 p.set_sub(rank("A"), [], MediaType.TV)
                 p.subscribechain.add.assert_called_once()
 
+    def test_original_history_import_preserves_both_and_deduplicates(self):
+        for version in ("v2", "v3"):
+            with self.subTest(version=version):
+                _, cls = load_implementation(version)
+                plus = [{"title": "A", "unique": "maoyanrankplus: MediaType.TV_A_2026", "time": "plus"},
+                        {"title": "B", "unique": "maoyanrankplus: MediaType.TV_B_2026"}]
+                original = [{"title": "A", "unique": "maoyanrank: MediaType.TV_A_2026", "time": "original"},
+                            {"title": "C", "unique": "maoyanrank: MediaType.TV_C_2026", "tmdbid": 42},
+                            {"title": "C", "unique": "maoyanrank: MediaType.TV_C_2026", "tmdbid": 42},
+                            {"title": "C", "unique": "maoyanrank: MediaType.TV_C_2025", "tmdbid": 42},
+                            None, {"title": ""}]
+                snapshot = json.dumps(original)
+                p = plugin_for(cls, [], {"C": media("C", year="2026")})
+                db = {"MaoyanRank": original, "MaoyanRankPlus": plus}
+                p.get_data = Mock(side_effect=lambda key, plugin_id="MaoyanRankPlus": db.get(plugin_id))
+                p.save_data = Mock(side_effect=lambda key, value: db.update({"MaoyanRankPlus": value}))
+                p.del_data = Mock()
+                p._MaoyanRankPlus__update_config = Mock()
+                p._import_original_history = True
+                p._clear = True
+                with self.assertLogs("test", "INFO") as logs:
+                    p._MaoyanRankPlus__apply_history_actions()
+                self.assertIn("新增 2 条，重复 2 条，无效 2 条", " ".join(logs.output))
+                p.get_data.assert_any_call("history", plugin_id="MaoyanRank")
+                p.save_data.assert_called_once()
+                p.del_data.assert_not_called()
+                p.subscribechain.add.assert_not_called()
+                self.assertFalse(p._import_original_history)
+                self.assertFalse(p._clear)
+                p._MaoyanRankPlus__update_config.assert_called_once()
+                self.assertEqual(json.dumps(original), snapshot)
+                merged = db["MaoyanRankPlus"]
+                self.assertEqual(merged[:2], plus)
+                self.assertEqual(merged[2]["unique"], "maoyanrankplus: MediaType.TV_C_2026")
+                self.assertEqual(merged[3]["unique"], "maoyanrankplus: MediaType.TV_C_2025")
+                self.assertEqual(len(merged), 4)
+                p._import_original_history = True
+                p._MaoyanRankPlus__apply_history_actions()
+                p.save_data.assert_called_once()  # repeated import is idempotent
+                # Imported history must suppress the same rank entry before recognition.
+                clock = Mock(wraps=datetime.datetime)
+                clock.now.return_value = datetime.datetime(2026, 12, 10, tzinfo=ZoneInfo("Asia/Shanghai"))
+                with patch.dict(cls.set_sub.__globals__, {"datetime": SimpleNamespace(datetime=clock)}):
+                    p.set_sub(rank("C"), merged, MediaType.TV)
+                p.chain.recognize_media.assert_not_called()
+                p.subscribechain.add.assert_not_called()
+
+    def test_import_absent_or_invalid_history_does_not_overwrite(self):
+        for version in ("v2", "v3"):
+            for source in (None, [], {"bad": "format"}):
+                with self.subTest(version=version, source=source):
+                    _, cls = load_implementation(version)
+                    p = cls()
+                    p._import_original_history = True
+                    p._clear = False
+                    p.get_data = Mock(side_effect=lambda key, plugin_id=None: source if plugin_id else [])
+                    p.save_data = Mock()
+                    p.del_data = Mock()
+                    p._MaoyanRankPlus__update_config = Mock()
+                    p._MaoyanRankPlus__apply_history_actions()
+                    p.save_data.assert_not_called()
+                    p.del_data.assert_not_called()
+                    self.assertFalse(p._import_original_history)
+                    p._MaoyanRankPlus__update_config.assert_called_once()
+
+    def test_v3_migrates_imported_legacy_tmdb_record_without_touching_original(self):
+        _, cls = load_implementation("v3")
+        original = [{"title": "A", "unique": "maoyanrank: MediaType.TV_A_2020", "tmdbid": 123}]
+        db = {"MaoyanRank": original, "MaoyanRankPlus": []}
+        p = cls()
+        p.get_data = Mock(side_effect=lambda key, plugin_id="MaoyanRankPlus": db.get(plugin_id))
+        p.save_data = Mock(side_effect=lambda key, value: db.update({"MaoyanRankPlus": value}))
+        source_tmdb = SimpleNamespace(value="tmdb")
+
+        def resolve(media_source, media_id):
+            return (source_tmdb, str(media_id)) if media_id and media_source else (None, None)
+
+        p._MaoyanRankPlus__import_history_once()
+        with patch.dict(cls._MaoyanRankPlus__migrate_history_identity.__globals__,
+                        {"MediaSource": SimpleNamespace(TMDB=source_tmdb),
+                         "resolve_media_identity": resolve}):
+            p._MaoyanRankPlus__migrate_history_identity()
+        self.assertEqual(db["MaoyanRankPlus"], [{"title": "A",
+                         "unique": "maoyanrankplus: MediaType.TV_A_2020",
+                         "media_source": "tmdb", "media_id": "123"}])
+        self.assertEqual(original, [{"title": "A",
+                         "unique": "maoyanrank: MediaType.TV_A_2020", "tmdbid": 123}])
+        p._MaoyanRankPlus__import_history_once()
+        self.assertEqual(len(db["MaoyanRankPlus"]), 1)
+
+    def test_legacy_history_without_unique_dedupes_across_identity_formats(self):
+        for version in ("v2", "v3"):
+            _, cls = load_implementation(version)
+            existing = [{"title": "A", "type": "电视剧", "year": 2020, "time": "2020-01-01",
+                         "media_source": "tmdb", "media_id": "123"}]
+            original = [{"title": "A", "type": "电视剧", "year": "2020", "time": "2020-01-01",
+                         "tmdbid": 123}]
+            merged, added, skipped, invalid = cls._MaoyanRankPlus__merge_original_history(existing, original)
+            self.assertEqual((added, skipped, invalid), (0, 1, 0))
+            self.assertEqual(merged, existing)
+
     def test_year_dropdown_is_single_select_and_dynamic(self):
         def find_year_field(node):
             if isinstance(node, list):
@@ -333,10 +436,12 @@ class GenreTests(unittest.TestCase):
             self.assertEqual(defaults["genres"], [])
             self.assertEqual(defaults["genre_blacklist"], [])
             self.assertEqual(defaults["min_year"], "")
+            self.assertFalse(defaults["import_original_history"])
             self.assertTrue(defaults["douban_genres"])
             self.assertIn('"model": "genres"', json.dumps(form, ensure_ascii=False))
             self.assertIn('"model": "genre_blacklist"', json.dumps(form, ensure_ascii=False))
             self.assertIn('"model": "min_year"', json.dumps(form, ensure_ascii=False))
+            self.assertIn('"model": "import_original_history"', json.dumps(form, ensure_ascii=False))
             self.assertIn('"model": "douban_genres"', json.dumps(form, ensure_ascii=False))
             index = json.loads((ROOT / f"package.{version}.json").read_text())["MaoyanRankPlus"]
             tree = ast.parse((ROOT / f"plugins.{version}/maoyanrankplus/__init__.py").read_text())
