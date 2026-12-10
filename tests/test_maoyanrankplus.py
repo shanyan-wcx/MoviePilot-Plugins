@@ -1,0 +1,164 @@
+"""Offline verification using real plugin methods and mocked MoviePilot chains."""
+import ast
+import datetime
+import importlib.util
+import json
+import logging
+import unittest
+from enum import Enum
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, Dict, List, Tuple
+from unittest.mock import Mock
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class MediaType(Enum):
+    TV = "电视剧"
+    MOVIE = "电影"
+
+
+class MetaInfo:
+    def __init__(self, title):
+        self.name = title
+        self.begin_season = None
+        self.year = None
+
+
+def load_implementation(version):
+    folder = ROOT / f"plugins.{version}" / "maoyanrankplus"
+    spec = importlib.util.spec_from_file_location(f"genres_{version}", folder / "genres.py")
+    genres = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(genres)
+
+    # Isolate the production methods from unavailable host imports.
+    tree = ast.parse((folder / "__init__.py").read_text())
+    node = next(n for n in tree.body if isinstance(n, ast.ClassDef))
+    method_names = {"get_form", "set_sub", "__genre_allowed", "__release_year", "__update_config"}
+    node.body = [n for n in node.body if isinstance(n, ast.FunctionDef) and n.name in method_names]
+    node.bases = []
+    module = ast.Module(body=[node], type_ignores=[])
+    scope = dict(vars(genres))
+    scope.update(datetime=datetime, logger=logging.getLogger("test"), MediaInfo=SimpleNamespace,
+                 MetaInfo=MetaInfo, MediaType=MediaType, Any=Any, Dict=Dict, List=List, Tuple=Tuple)
+    exec(compile(module, str(folder / "__init__.py"), "exec"), scope)
+    return genres, scope["MaoyanRankPlus"]
+
+
+def media(title, genres=None, **kwargs):
+    values = dict(title=title, title_year=title, year="2026", type=MediaType.TV,
+                  media_source=SimpleNamespace(value="tmdb"), media_id="123", tmdb_id=123,
+                  genres=genres or [], genre_ids=[], overview="", tmdb_info={}, douban_info={},
+                  douban_id=None, imdb_id=None, get_poster_image=lambda: "")
+    values.update(kwargs)
+    return SimpleNamespace(**values)
+
+
+def plugin_for(cls, selected, recognized, douban=None):
+    p = cls()
+    p._genres = selected
+    p._douban_genres = True
+    p.chain = Mock()
+    p.chain.recognize_media.side_effect = lambda meta, **_: recognized.get(meta.name)
+    p.chain.douban_info.return_value = douban
+    p.chain.match_doubaninfo.return_value = douban
+    p.downloadchain = Mock()
+    p.downloadchain.get_no_exists_info.return_value = (False, {})
+    p.subscribechain = Mock()
+    p.subscribechain.exists.return_value = False
+    p._MaoyanRankPlus__resolve_tv_subscribe_season = Mock(return_value=1)
+    return p
+
+
+def rank(*names):
+    return [{"title": n, "releaseInfo": "开播首日"} for n in names]
+
+
+class GenreTests(unittest.TestCase):
+    def test_structured_fields_and_aliases(self):
+        for version in ("v2", "v3"):
+            with self.subTest(version=version):
+                g, _ = load_implementation(version)
+                actual = g.media_genres(media("A", [{"name": "Drama"}, {"name": "愛情"}],
+                                              genre_ids=[10765], douban_info={"genres": ["古装"]}))
+                self.assertTrue(g.matches_genres(g.selected_genres("言情"), actual))
+                self.assertTrue(g.matches_genres(g.selected_genres(["科幻"]), actual))
+                self.assertTrue(g.matches_genres(g.selected_genres(["古装"]), actual))
+                self.assertFalse(g.matches_genres(g.selected_genres(["犯罪"]), actual))
+                self.assertFalse(g.matches_genres({"爱情"}, {"剧情"}))
+                self.assertFalse(g.matches_genres({"爱情"}, set()))
+                self.assertTrue(g.matches_genres(set(), set()))
+                self.assertEqual(g.selected_genres("爱情，古装; 喜剧"), {"爱情", "古装", "喜剧"})
+
+    def test_only_matching_ranks_subscribe(self):
+        for version in ("v2", "v3"):
+            with self.subTest(version=version):
+                _, cls = load_implementation(version)
+                p = plugin_for(cls, ["爱情", "古装"], {
+                    "romance": media("romance", [{"name": "爱情"}]),
+                    "crime": media("crime", [{"name": "犯罪"}]),
+                    "unknown": media("unknown"),
+                    "costume": media("costume", ["古装"]),
+                })
+                p._douban_genres = False
+                history = []
+                p.set_sub(rank("romance", "crime", "unknown", "costume"), history, MediaType.TV)
+                self.assertEqual([c.kwargs["title"] for c in p.subscribechain.add.call_args_list],
+                                 ["romance", "costume"])
+                self.assertEqual(p.downloadchain.get_no_exists_info.call_count, 2)
+                self.assertEqual([h["title"] for h in history], ["romance", "costume"])
+                p.set_sub(rank("romance"), history, MediaType.TV)
+                self.assertEqual(p.subscribechain.add.call_count, 2)
+
+    def test_douban_enrichment_and_failure(self):
+        for version in ("v2", "v3"):
+            with self.subTest(version=version):
+                _, cls = load_implementation(version)
+                p = plugin_for(cls, ["爱情"], {"A": media("A", ["剧情"], douban_id="456")},
+                               {"genres": ["爱情", "剧情"]})
+                p.set_sub(rank("A"), [], MediaType.TV)
+                p.chain.douban_info.assert_called_once_with(doubanid="456", mtype=MediaType.TV)
+                p.subscribechain.add.assert_called_once()
+                p.subscribechain.add.reset_mock()
+                p.chain.douban_info.side_effect = RuntimeError("network error")
+                with self.assertLogs("test", "WARNING"):
+                    p.set_sub(rank("A"), [], MediaType.TV)
+                p.subscribechain.add.assert_not_called()
+                p = plugin_for(cls, ["爱情"], {"A": media("A", ["Drama"])}, {"genres": ["爱情"]})
+                p.set_sub(rank("A"), [], MediaType.TV)
+                p.chain.match_doubaninfo.assert_called_once()
+                p.subscribechain.add.assert_called_once()
+
+    def test_empty_filter_preserves_behavior(self):
+        for version in ("v2", "v3"):
+            _, cls = load_implementation(version)
+            p = plugin_for(cls, [], {"A": media("A")})
+            p.set_sub(rank("A"), [], MediaType.TV)
+            p.subscribechain.add.assert_called_once()
+            p.chain.douban_info.assert_not_called()
+            p.chain.match_doubaninfo.assert_not_called()
+
+    def test_config_and_market_contract(self):
+        for version in ("v2", "v3"):
+            _, cls = load_implementation(version)
+            form, defaults = cls().get_form()
+            self.assertEqual(defaults["genres"], [])
+            self.assertTrue(defaults["douban_genres"])
+            self.assertIn('"model": "genres"', json.dumps(form, ensure_ascii=False))
+            self.assertIn('"model": "douban_genres"', json.dumps(form, ensure_ascii=False))
+            index = json.loads((ROOT / f"package.{version}.json").read_text())["MaoyanRankPlus"]
+            tree = ast.parse((ROOT / f"plugins.{version}/maoyanrankplus/__init__.py").read_text())
+            main_cls = next(n for n in tree.body if isinstance(n, ast.ClassDef))
+            attrs = {n.targets[0].id: ast.literal_eval(n.value) for n in main_cls.body
+                     if isinstance(n, ast.Assign) and isinstance(n.targets[0], ast.Name)
+                     and n.targets[0].id in ("plugin_version", "plugin_name", "plugin_config_prefix")}
+            self.assertEqual(main_cls.name, "MaoyanRankPlus")
+            self.assertEqual(attrs["plugin_version"], index["version"])
+            self.assertEqual(attrs["plugin_name"], index["name"])
+            self.assertEqual(attrs["plugin_config_prefix"], "maoyanrankplus_")
+            self.assertFalse(index["release"])
+
+
+if __name__ == "__main__":
+    unittest.main()
