@@ -50,7 +50,7 @@ class MaoyanRankPlus(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/baozaodetudou/MoviePilot-Plugins/main/icons/maoyan.jpg"
     # 插件版本
-    plugin_version = "4.4.0"
+    plugin_version = "4.4.1"
     # 插件作者
     plugin_author = "shanyan-wcx（基于逗猫原版）"
     # 作者主页
@@ -214,6 +214,7 @@ class MaoyanRankPlus(_PluginBase):
 
     def get_form(self) -> Tuple[List[dict], Dict[str, Any]]:
         """提供榜单类型、平台、数量和执行周期配置。"""
+        current_year = datetime.datetime.now(pytz.timezone(settings.TZ)).year
         return [
             {
                 'component': 'VForm',
@@ -412,13 +413,19 @@ class MaoyanRankPlus(_PluginBase):
                             'component': 'VCol',
                             'props': {'cols': 12},
                             'content': [{
-                                'component': 'VTextField',
+                                'component': 'VSelect',
                                 'props': {
                                     'model': 'min_year',
                                     'label': '年份下限（含）',
-                                    'placeholder': '例如 2025 或 当年',
-                                    'clearable': True,
-                                    'hint': '留空不限年份；输入四位年份或“当年”，按系统时区自动更新。年份未知则跳过。',
+                                    'multiple': False,
+                                    'items': [
+                                        {'title': '不限制', 'value': ''},
+                                        {'title': '当年', 'value': '当年'},
+                                    ] + [
+                                        {'title': str(year), 'value': str(year)}
+                                        for year in range(current_year, 1969, -1)
+                                    ],
+                                    'hint': '指定年份及以后；当年按系统时区自动更新。启用年份筛选后，未知年份跳过。',
                                     'persistent-hint': True,
                                 }
                             }]
@@ -1143,7 +1150,7 @@ class MaoyanRankPlus(_PluginBase):
         try:
             min_year = self.__resolve_min_year(self._min_year, current_time.year)
         except ValueError:
-            logger.error(f"猫眼年份：无效年份下限 {self._min_year!r}，请填写四位年份、当年或留空；本次跳过订阅")
+            logger.error(f"猫眼年份：无效年份下限 {self._min_year!r}，请选择不限制、当年或有效年份；本次跳过订阅")
             return
         for addr in addr_list:
             title = "未知标题"

@@ -2,7 +2,7 @@
   "MaoyanRankPlus": {
     "name": "猫眼榜单订阅 Plus",
     "description": "监控猫眼榜单，支持年份、题材白名单/黑名单及 TMDB、豆瓣联合筛选。",
-    "version": "3.9.0",
+    "version": "3.9.1",
     "icon": "https://raw.githubusercontent.com/baozaodetudou/MoviePilot-Plugins/main/icons/maoyan.jpg",
     "color": "#fefefe",
     "author": "shanyan-wcx（基于逗猫原版）",
@@ -12,6 +12,7 @@
     "v3": false,
     "plugin_readme": "https://github.com/shanyan-wcx/MoviePilot-Plugins/blob/main/README.md",
     "history": {
+      "v3.9.1": "年份下限改为单选下拉菜单，支持不限制、当年及 1970 年至当前年份。",
       "v3.9.0": "新增年份下限筛选（含指定年份），支持动态当年，适用于全部榜单。",
       "v3.8.0": "新增题材黑名单（优先排除）、TMDB 与豆瓣双向补查和合并题材筛选。",
       "v3.7.0": "基于官方 3.6，新增多选/自定义题材过滤、豆瓣补充题材。"

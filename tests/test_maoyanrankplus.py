@@ -292,6 +292,40 @@ class GenreTests(unittest.TestCase):
                 p.set_sub(rank("A"), [], MediaType.TV)
                 p.subscribechain.add.assert_called_once()
 
+    def test_year_dropdown_is_single_select_and_dynamic(self):
+        def find_year_field(node):
+            if isinstance(node, list):
+                for child in node:
+                    result = find_year_field(child)
+                    if result is not None:
+                        return result
+            elif isinstance(node, dict):
+                if node.get("props", {}).get("model") == "min_year":
+                    return node
+                return find_year_field(node.get("content", []))
+            return None
+
+        for version in ("v2", "v3"):
+            with self.subTest(version=version):
+                _, cls = load_implementation(version)
+                p = cls()
+                clock = Mock(wraps=datetime.datetime)
+                dates = iter([datetime.datetime(2026, 12, 31, 15, 59, tzinfo=datetime.timezone.utc),
+                              datetime.datetime(2026, 12, 31, 16, 0, tzinfo=datetime.timezone.utc)])
+                clock.now.side_effect = lambda tz: next(dates).astimezone(tz)
+                with patch.dict(cls.get_form.__globals__, {"datetime": SimpleNamespace(datetime=clock)}):
+                    for current_year in (2026, 2027):
+                        form, defaults = p.get_form()
+                        field = find_year_field(form)
+                        self.assertEqual(field["component"], "VSelect")
+                        self.assertFalse(field["props"]["multiple"])
+                        expected = [{"title": "不限制", "value": ""},
+                                    {"title": "当年", "value": "当年"}]
+                        expected += [{"title": str(y), "value": str(y)}
+                                     for y in range(current_year, 1969, -1)]
+                        self.assertEqual(field["props"]["items"], expected)
+                        self.assertEqual(defaults["min_year"], "")
+
     def test_config_and_market_contract(self):
         for version in ("v2", "v3"):
             _, cls = load_implementation(version)
