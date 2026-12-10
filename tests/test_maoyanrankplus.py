@@ -39,7 +39,8 @@ def load_implementation(version):
     method_names = {"get_form", "set_sub", "__genre_allowed", "__release_year", "__update_config",
                     "__parse_year", "__resolve_min_year", "__history_unique", "__legacy_history_key",
                     "__merge_original_history", "__import_history_once", "__apply_history_actions",
-                    "__migrate_history_identity"}
+                    "__migrate_history_identity", "__air_date_year", "__tv_air_years",
+                    "__has_last_air_date", "__year_allowed", "__safe_int"}
     node.body = [n for n in node.body if isinstance(n, ast.FunctionDef) and n.name in method_names]
     node.bases = []
     module = ast.Module(body=[node], type_ignores=[])
@@ -249,6 +250,87 @@ class GenreTests(unittest.TestCase):
                                      ["boundary", "new"])
                     self.assertEqual([h["title"] for h in history], ["boundary", "new"])
                     self.assertEqual(p.downloadchain.get_no_exists_info.call_count, 2)
+
+    def test_tv_year_includes_cross_year_updates_and_regular_new_seasons(self):
+        for version in ("v2", "v3"):
+            with self.subTest(version=version):
+                _, cls = load_implementation(version)
+                recognized = {
+                    "cross_year": media("cross_year", ["爱情"], year="2025",
+                                        tmdb_info={"last_air_date": "2026-01-02"}),
+                    "new_season": media("new_season", ["爱情"], year="2020",
+                                        tmdb_info={"last_air_date": "2024-11-08", "seasons": [
+                                            {"season_number": 1, "air_date": "2020-01-01"},
+                                            {"season_number": 2, "air_date": "2026-04-01"}]}),
+                    "season_years": media("season_years", ["爱情"], year="2020",
+                                          season_years={1: "2020", 2: "2026"}),
+                    "next_episode": media("next_episode", ["爱情"], year="2025",
+                                          next_episode_to_air={"air_date": "2026-01-01", "season_number": 1}),
+                    "last_episode": media("last_episode", ["爱情"], year="2025",
+                                          tmdb_info={"last_episode_to_air": {"air_date": "2026-01-02",
+                                                                            "season_number": 1}}),
+                    "ended": media("ended", ["爱情"], year="2025",
+                                   tmdb_info={"last_air_date": "2025-12-31"}),
+                    "status_only": media("status_only", ["爱情"], year="2020",
+                                         tmdb_info={"status": "Returning Series", "in_production": True}),
+                    "special_only": media("special_only", ["爱情"], year="2020",
+                                          tmdb_info={"last_air_date": "2020-12-31", "seasons": [
+                                              {"season_number": 0, "air_date": "2026-01-01"}]}),
+                    "no_year": media("no_year", ["爱情"], year=None,
+                                     tmdb_info={"last_air_date": "2026-02-02"}),
+                    "bad_date": media("bad_date", ["爱情"], year="2020",
+                                      tmdb_info={"last_air_date": "2026-02-30", "seasons": 1}),
+                    "wrong_genre": media("wrong_genre", ["犯罪"], year="2020",
+                                         tmdb_info={"last_air_date": "2026-01-01"}),
+                }
+                p = plugin_for(cls, ["爱情"], recognized)
+                p._min_year = "2026"
+                p._douban_genres = False
+                p.set_sub(rank(*recognized), [], MediaType.TV)
+                self.assertEqual([c.kwargs["title"] for c in p.subscribechain.add.call_args_list],
+                                 ["cross_year", "new_season", "season_years",
+                                  "next_episode", "last_episode", "no_year"])
+                # Only incomplete older metadata triggers an extra TMDB request.
+                self.assertEqual(p.chain.tmdb_info.call_count, 2)
+
+    def test_tv_year_enrichment_and_movie_year_unchanged(self):
+        for version in ("v2", "v3"):
+            with self.subTest(version=version):
+                _, cls = load_implementation(version)
+                p = plugin_for(cls, [], {"A": media("A", year="2025", tmdb_id=123)},
+                               tmdb={"last_air_date": "2026-01-01"})
+                p._min_year = "2026"
+                p.set_sub(rank("A"), [], MediaType.TV)
+                p.chain.tmdb_info.assert_called_once_with(tmdbid=123, mtype=MediaType.TV)
+                p.subscribechain.add.assert_called_once()
+                # Movie metadata must not be rescued by television-specific dates.
+                p.subscribechain.add.reset_mock()
+                p.chain.tmdb_info.reset_mock()
+                p.chain.recognize_media.side_effect = lambda **_: media(
+                    "A", year="2025", type=MediaType.MOVIE, tmdb_info={"last_air_date": "2026-01-01"})
+                p.set_sub(rank("A"), [], MediaType.MOVIE)
+                p.subscribechain.add.assert_not_called()
+                p.chain.tmdb_info.assert_not_called()
+
+    def test_tv_year_match_short_metadata_then_fetch_and_failure(self):
+        for version in ("v2", "v3"):
+            with self.subTest(version=version):
+                _, cls = load_implementation(version)
+                a = media("A", year="2024", tmdb_id=None,
+                          media_source=SimpleNamespace(value="douban"))
+                p = plugin_for(cls, [], {"A": a})
+                p._min_year = "2026"
+                p.chain.match_tmdbinfo.return_value = {"id": 987, "first_air_date": "2024-01-01"}
+                p.chain.tmdb_info.return_value = {"last_air_date": "2026-01-01"}
+                p.set_sub(rank("A"), [], MediaType.TV)
+                p.chain.match_tmdbinfo.assert_called_once()
+                p.chain.tmdb_info.assert_called_once_with(tmdbid=987, mtype=MediaType.TV)
+                p.subscribechain.add.assert_called_once()
+                p.subscribechain.add.reset_mock()
+                p.chain.tmdb_info.side_effect = RuntimeError("network error")
+                with self.assertLogs("test", "WARNING"):
+                    p.set_sub(rank("A"), [], MediaType.TV)
+                p.subscribechain.add.assert_not_called()
 
     def test_current_year_rollover_uses_configured_timezone(self):
         for version in ("v2", "v3"):

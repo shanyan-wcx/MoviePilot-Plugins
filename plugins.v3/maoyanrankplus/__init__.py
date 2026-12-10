@@ -50,7 +50,7 @@ class MaoyanRankPlus(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/baozaodetudou/MoviePilot-Plugins/main/icons/maoyan.jpg"
     # 插件版本
-    plugin_version = "4.5.0"
+    plugin_version = "4.6.0"
     # 插件作者
     plugin_author = "shanyan-wcx（基于逗猫原版）"
     # 作者主页
@@ -526,7 +526,7 @@ class MaoyanRankPlus(_PluginBase):
                                         {'title': str(year), 'value': str(year)}
                                         for year in range(current_year, 1969, -1)
                                     ],
-                                    'hint': '指定年份及以后；当年按系统时区自动更新。启用年份筛选后，未知年份跳过。',
+                                    'hint': '电影按上映年份；剧集按首播、最近播出或新季年份，当年自动更新。无法确认则跳过。',
                                     'persistent-hint': True,
                                 }
                             }]
@@ -1275,12 +1275,9 @@ class MaoyanRankPlus(_PluginBase):
                 if not mediainfo:
                     logger.warn(f'未识别到媒体信息，标题：{title}，年份：{year}')
                     continue
-                # 以识别结果的首播/上映年份为准，而非榜单热度日期；先筛年份以减少题材补查。
-                if min_year is not None:
-                    media_year = self.__parse_year(getattr(mediainfo, "year", None))
-                    if media_year is None or media_year < min_year:
-                        logger.info(f"猫眼年份：{mediainfo.title} 跳过，实际年份 {media_year or '未知'}，要求 {min_year} 年及以后")
-                        continue
+                # 电影按上映年份；剧集同时考虑跨年更新及新季播出。
+                if min_year is not None and not self.__year_allowed(mediainfo, meta, mtype, min_year):
+                    continue
                 # 在媒体库/订阅查询及任何订阅写入之前进行题材过滤。
                 if not self.__genre_allowed(mediainfo, meta, mtype):
                     continue
@@ -1343,6 +1340,114 @@ class MaoyanRankPlus(_PluginBase):
         if year is None:
             raise ValueError("无效年份")
         return year
+
+    @classmethod
+    def __air_date_year(cls, value) -> int | None:
+        """仅接受明确年份或有效 ISO 播出日期。"""
+        year = cls.__parse_year(value)
+        if year is not None:
+            return year
+        if not isinstance(value, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+            return None
+        try:
+            return datetime.date.fromisoformat(value).year
+        except ValueError:
+            return None
+
+    @classmethod
+    def __tv_air_years(cls, data) -> set:
+        """从剧集或季详情提取首播、最后播出及已公布更新日期。"""
+        if not isinstance(data, dict):
+            return set()
+        years = set()
+
+        def add(value):
+            year = cls.__air_date_year(value)
+            if year is not None:
+                years.add(year)
+
+        for key in ("first_air_date", "last_air_date", "air_date", "release_date"):
+            add(data.get(key))
+        for key in ("last_episode_to_air", "next_episode_to_air"):
+            episode = data.get(key)
+            if isinstance(episode, dict) and cls.__safe_int(episode.get("season_number")) != 0:
+                add(episode.get("air_date"))
+        episodes = data.get("episodes")
+        for episode in episodes if isinstance(episodes, (list, tuple)) else ():
+            if isinstance(episode, dict) and cls.__safe_int(episode.get("season_number")) != 0:
+                add(episode.get("air_date"))
+        seasons = data.get("seasons")
+        for season in seasons if isinstance(seasons, (list, tuple)) else ():
+            if isinstance(season, dict) and (cls.__safe_int(season.get("season_number")) or 0) > 0:
+                # 排除特别篇（第 0 季），只匹配常规剧集。
+                years.update(cls.__tv_air_years(season))
+        return years
+
+    @classmethod
+    def __has_last_air_date(cls, data) -> bool:
+        if not isinstance(data, dict):
+            return False
+        if cls.__air_date_year(data.get("last_air_date")) is not None:
+            return True
+        last = data.get("last_episode_to_air")
+        return (isinstance(last, dict) and cls.__safe_int(last.get("season_number")) != 0
+                and cls.__air_date_year(last.get("air_date")) is not None)
+
+    def __year_allowed(self, mediainfo: MediaInfo, meta: MetaInfo, mtype: MediaType, min_year: int) -> bool:
+        """剧集只要首播或明确的常规更新/新季日期达标即可通过。"""
+        media_year = self.__parse_year(getattr(mediainfo, "year", None))
+        if media_year is not None and media_year >= min_year:
+            return True
+        years = {media_year} if media_year is not None else set()
+        if mtype == MediaType.TV:
+            tmdb = getattr(mediainfo, "tmdb_info", None)
+            local = {key: getattr(mediainfo, key, None) for key in (
+                "first_air_date", "last_air_date", "release_date",
+                "last_episode_to_air", "next_episode_to_air"
+            )}
+            local["seasons"] = getattr(mediainfo, "season_info", None)
+            years.update(self.__tv_air_years(local))
+            years.update(self.__tv_air_years(tmdb))
+            season_years = getattr(mediainfo, "season_years", None)
+            if isinstance(season_years, dict):
+                for number, value in season_years.items():
+                    if (self.__safe_int(number) or 0) > 0:
+                        year = self.__parse_year(value)
+                        if year is not None:
+                            years.add(year)
+
+            if any(year >= min_year for year in years):
+                logger.info(f"猫眼年份：{mediainfo.title} 首播较早，但播出/更新年份 {max(years)} 达标")
+                return True
+
+            # 识别结果不一定包含最后一集播出日期（例如豆瓣主源），补查完整 TMDB 剧集详情。
+            if not self.__has_last_air_date(tmdb) and not self.__has_last_air_date(local):
+                try:
+                    tmdbid = getattr(mediainfo, "tmdb_id", None)
+                    year = getattr(mediainfo, "year", None)
+                    imdbid = getattr(mediainfo, "imdb_id", None)
+                    info = None
+                    if tmdbid:
+                        info = self.chain.tmdb_info(tmdbid=int(tmdbid), mtype=MediaType.TV)
+                    elif imdbid or year:
+                        info = self.chain.match_tmdbinfo(name=mediainfo.title, mtype=MediaType.TV,
+                                                         year=str(year) if year else None, season=None,
+                                                         imdbid=imdbid)
+                        # 匹配返回的简要信息可能没有最近一集，按确定的 TMDB ID 补充完整剧集详情。
+                        if (isinstance(info, dict) and info.get("id")
+                                and not self.__has_last_air_date(info)
+                                and not any(y >= min_year for y in self.__tv_air_years(info))):
+                            years.update(self.__tv_air_years(info))
+                            info = self.chain.tmdb_info(tmdbid=int(info["id"]), mtype=MediaType.TV)
+                    years.update(self.__tv_air_years(info))
+                except Exception as err:
+                    logger.warning(f"猫眼年份：{mediainfo.title} TMDB 播出日期补查失败：{err}")
+            if any(year >= min_year for year in years):
+                logger.info(f"猫眼年份：{mediainfo.title} 首播较早，但播出/更新年份 {max(years)} 达标")
+                return True
+
+        logger.info(f"猫眼年份：{mediainfo.title} 跳过，已知年份 {max(years) if years else '未知'}，要求 {min_year} 年及以后")
+        return False
 
     def __genre_allowed(self, mediainfo: MediaInfo, meta: MetaInfo, mtype: MediaType) -> bool:
         """合并明确题材；先排除黑名单，再匹配白名单，不改变订阅身份。"""
