@@ -45,11 +45,11 @@ class MaoyanRankPlus(_PluginBase):
     # 插件名称
     plugin_name = "猫眼榜单订阅 Plus"
     # 插件描述
-    plugin_desc = "监控猫眼榜单，支持题材白名单/黑名单及 TMDB、豆瓣联合筛选。"
+    plugin_desc = "监控猫眼榜单，支持年份、题材白名单/黑名单及 TMDB、豆瓣联合筛选。"
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/baozaodetudou/MoviePilot-Plugins/main/icons/maoyan.jpg"
     # 插件版本
-    plugin_version = "3.8.0"
+    plugin_version = "3.9.0"
     # 插件作者
     plugin_author = "shanyan-wcx（基于逗猫原版）"
     # 作者主页
@@ -77,6 +77,7 @@ class MaoyanRankPlus(_PluginBase):
     _num = 10
     _genres = None
     _genre_blacklist = None
+    _min_year = ""
     _douban_genres = True
     _all_enabled: bool = False
     _all_num = 10
@@ -98,6 +99,7 @@ class MaoyanRankPlus(_PluginBase):
         config = config or {}
         self._genres = config.get("genres") or []
         self._genre_blacklist = config.get("genre_blacklist") or []
+        self._min_year = config.get("min_year", "")
         self._douban_genres = config.get("douban_genres", True)
         if config:
             self._enabled = config.get("enabled")
@@ -367,6 +369,24 @@ class MaoyanRankPlus(_PluginBase):
                                     'closable-chips': True,
                                     'clearable': True,
                                     'hint': '命中任一明确黑名单题材即跳过；留空不排除。可自定义题材。',
+                                    'persistent-hint': True,
+                                }
+                            }]
+                        }]
+                    },
+                    {
+                        'component': 'VRow',
+                        'content': [{
+                            'component': 'VCol',
+                            'props': {'cols': 12},
+                            'content': [{
+                                'component': 'VTextField',
+                                'props': {
+                                    'model': 'min_year',
+                                    'label': '年份下限（含）',
+                                    'placeholder': '例如 2025 或 当年',
+                                    'clearable': True,
+                                    'hint': '留空不限年份；输入四位年份或“当年”，按系统时区自动更新。年份未知则跳过。',
                                     'persistent-hint': True,
                                 }
                             }]
@@ -645,6 +665,7 @@ class MaoyanRankPlus(_PluginBase):
             "num": 10,
             "genres": [],
             "genre_blacklist": [],
+            "min_year": "",
             "douban_genres": True,
             "all_enabled": False,
             "tx_enabled": False,
@@ -951,6 +972,7 @@ class MaoyanRankPlus(_PluginBase):
             "num": self._num,
             "genres": self._genres,
             "genre_blacklist": self._genre_blacklist,
+            "min_year": self._min_year,
             "douban_genres": self._douban_genres,
             "all_enabled": self._all_enabled,
             "tx_enabled": self._tx_enabled,
@@ -1079,8 +1101,13 @@ class MaoyanRankPlus(_PluginBase):
         """
         将猫眼榜单条目识别为媒体信息，并添加到 MoviePilot 订阅。
         """
-        # 获取当前日期时间
-        current_time = datetime.datetime.now()
+        # 每次执行按 MoviePilot 配置时区重新计算动态年份，不缓存“当年”。
+        current_time = datetime.datetime.now(pytz.timezone(settings.TZ))
+        try:
+            min_year = self.__resolve_min_year(self._min_year, current_time.year)
+        except ValueError:
+            logger.error(f"猫眼年份：无效年份下限 {self._min_year!r}，请填写四位年份、当年或留空；本次跳过订阅")
+            return
         for addr in addr_list:
             title = "未知标题"
             try:
@@ -1100,6 +1127,12 @@ class MaoyanRankPlus(_PluginBase):
                 if not mediainfo:
                     logger.warn(f'未识别到媒体信息，标题：{title}，年份：{year}')
                     continue
+                # 以识别结果的首播/上映年份为准，而非榜单热度日期；先筛年份以减少题材补查。
+                if min_year is not None:
+                    media_year = self.__parse_year(getattr(mediainfo, "year", None))
+                    if media_year is None or media_year < min_year:
+                        logger.info(f"猫眼年份：{mediainfo.title} 跳过，实际年份 {media_year or '未知'}，要求 {min_year} 年及以后")
+                        continue
                 # 在媒体库/订阅查询及任何订阅写入之前进行题材过滤。
                 if not self.__genre_allowed(mediainfo, meta, mtype):
                     continue
@@ -1137,6 +1170,29 @@ class MaoyanRankPlus(_PluginBase):
                 })
             except Exception as e:
                 logger.error(f"猫眼{mtype.value}条目 {title} 处理失败，继续处理下一条：{e}")
+
+    @staticmethod
+    def __parse_year(value) -> int | None:
+        """只接受明确的四位年份，不猜测未知或不规范的元数据。"""
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, (int, str)):
+            text = str(value).strip()
+            if re.fullmatch(r"[1-9][0-9]{3}", text):
+                return int(text)
+        return None
+
+    @classmethod
+    def __resolve_min_year(cls, value, current_year: int) -> int | None:
+        """留空不限；动态模式每次运行求值；其他输入必须为四位年份。"""
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return None
+        if isinstance(value, str) and value.strip().casefold() in ("当年", "current"):
+            return current_year
+        year = cls.__parse_year(value)
+        if year is None:
+            raise ValueError("无效年份")
+        return year
 
     def __genre_allowed(self, mediainfo: MediaInfo, meta: MetaInfo, mtype: MediaType) -> bool:
         """合并明确题材；先排除黑名单，再匹配白名单，不改变订阅身份。"""

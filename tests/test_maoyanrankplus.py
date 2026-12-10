@@ -9,7 +9,8 @@ from enum import Enum
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, List, Tuple
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
+from zoneinfo import ZoneInfo
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -35,13 +36,15 @@ def load_implementation(version):
     # Isolate the production methods from unavailable host imports.
     tree = ast.parse((folder / "__init__.py").read_text())
     node = next(n for n in tree.body if isinstance(n, ast.ClassDef))
-    method_names = {"get_form", "set_sub", "__genre_allowed", "__release_year", "__update_config"}
+    method_names = {"get_form", "set_sub", "__genre_allowed", "__release_year", "__update_config",
+                    "__parse_year", "__resolve_min_year"}
     node.body = [n for n in node.body if isinstance(n, ast.FunctionDef) and n.name in method_names]
     node.bases = []
     module = ast.Module(body=[node], type_ignores=[])
     scope = dict(vars(genres))
     scope.update(datetime=datetime, logger=logging.getLogger("test"), MediaInfo=SimpleNamespace,
-                 MetaInfo=MetaInfo, MediaType=MediaType, Any=Any, Dict=Dict, List=List, Tuple=Tuple)
+                 MetaInfo=MetaInfo, MediaType=MediaType, Any=Any, Dict=Dict, List=List, Tuple=Tuple,
+                 settings=SimpleNamespace(TZ="Asia/Shanghai"), pytz=SimpleNamespace(timezone=ZoneInfo))
     exec(compile(module, str(folder / "__init__.py"), "exec"), scope)
     return genres, scope["MaoyanRankPlus"]
 
@@ -59,6 +62,7 @@ def plugin_for(cls, selected, recognized, douban=None, blacklist=None, tmdb=None
     p = cls()
     p._genres = selected
     p._genre_blacklist = blacklist or []
+    p._min_year = ""
     p._douban_genres = True
     p.chain = Mock()
     p.chain.recognize_media.side_effect = lambda meta, **_: recognized.get(meta.name)
@@ -222,15 +226,83 @@ class GenreTests(unittest.TestCase):
             p.chain.tmdb_info.assert_not_called()
             p.chain.match_tmdbinfo.assert_not_called()
 
+    def test_fixed_year_and_genre_filters_apply_to_every_media_type(self):
+        for version in ("v2", "v3"):
+            for mtype in (MediaType.TV, MediaType.MOVIE):
+                with self.subTest(version=version, mtype=mtype):
+                    _, cls = load_implementation(version)
+                    recognized = {
+                        "old": media("old", ["爱情"], year="2024", type=mtype),
+                        "boundary": media("boundary", ["爱情"], year=2025, type=mtype),
+                        "new": media("new", ["爱情"], year="2026", type=mtype),
+                        "unknown": media("unknown", ["爱情"], year=None, type=mtype),
+                        "wrong_genre": media("wrong_genre", ["犯罪"], year="2026", type=mtype),
+                    }
+                    p = plugin_for(cls, ["爱情"], recognized)
+                    p._min_year = "2025"
+                    p._douban_genres = False
+                    history = []
+                    p.set_sub(rank(*recognized), history, mtype)
+                    self.assertEqual([c.kwargs["title"] for c in p.subscribechain.add.call_args_list],
+                                     ["boundary", "new"])
+                    self.assertEqual([h["title"] for h in history], ["boundary", "new"])
+                    self.assertEqual(p.downloadchain.get_no_exists_info.call_count, 2)
+
+    def test_current_year_rollover_uses_configured_timezone(self):
+        for version in ("v2", "v3"):
+            with self.subTest(version=version):
+                _, cls = load_implementation(version)
+                p = plugin_for(cls, [], {"A": media("A", year="2026"),
+                                          "B": media("B", year="2027")})
+                p._min_year = "当年"
+                clock = Mock(wraps=datetime.datetime)
+                dates = iter([datetime.datetime(2026, 12, 31, 15, 59, tzinfo=datetime.timezone.utc),
+                              datetime.datetime(2026, 12, 31, 16, 0, tzinfo=datetime.timezone.utc)])
+                clock.now.side_effect = lambda tz=None: (next(dates).astimezone(tz) if tz is not None
+                                                       else datetime.datetime(2026, 12, 31))
+                fake_datetime = SimpleNamespace(datetime=clock, date=datetime.date, timedelta=datetime.timedelta)
+                with patch.dict(cls.set_sub.__globals__, {"datetime": fake_datetime}):
+                    p.set_sub(rank("A", "B"), [], MediaType.TV)
+                    self.assertEqual([c.kwargs["title"] for c in p.subscribechain.add.call_args_list],
+                                     ["A", "B"])
+                    p.subscribechain.add.reset_mock()
+                    p.set_sub(rank("A", "B"), [], MediaType.TV)
+                    self.assertEqual([c.kwargs["title"] for c in p.subscribechain.add.call_args_list], ["B"])
+                self.assertEqual(p._min_year, "当年")
+
+    def test_year_input_validation_and_unrestricted_mode(self):
+        for version in ("v2", "v3"):
+            with self.subTest(version=version):
+                _, cls = load_implementation(version)
+                resolver = cls._MaoyanRankPlus__resolve_min_year
+                for blank in ("", "  ", None):
+                    self.assertIsNone(resolver(blank, 2026))
+                self.assertEqual(resolver(" current ", 2027), 2027)
+                self.assertEqual(resolver(2025, 2026), 2025)
+                for invalid in (0, False, 2025.0, "20", "2025年", "2025-2026", "abc"):
+                    with self.assertRaises(ValueError):
+                        resolver(invalid, 2026)
+                p = plugin_for(cls, [], {"A": media("A", year=None)})
+                p._min_year = "invalid"
+                with self.assertLogs("test", "ERROR"):
+                    p.set_sub(rank("A"), [], MediaType.TV)
+                p.chain.recognize_media.assert_not_called()
+                p.subscribechain.add.assert_not_called()
+                p._min_year = ""
+                p.set_sub(rank("A"), [], MediaType.TV)
+                p.subscribechain.add.assert_called_once()
+
     def test_config_and_market_contract(self):
         for version in ("v2", "v3"):
             _, cls = load_implementation(version)
             form, defaults = cls().get_form()
             self.assertEqual(defaults["genres"], [])
             self.assertEqual(defaults["genre_blacklist"], [])
+            self.assertEqual(defaults["min_year"], "")
             self.assertTrue(defaults["douban_genres"])
             self.assertIn('"model": "genres"', json.dumps(form, ensure_ascii=False))
             self.assertIn('"model": "genre_blacklist"', json.dumps(form, ensure_ascii=False))
+            self.assertIn('"model": "min_year"', json.dumps(form, ensure_ascii=False))
             self.assertIn('"model": "douban_genres"', json.dumps(form, ensure_ascii=False))
             index = json.loads((ROOT / f"package.{version}.json").read_text())["MaoyanRankPlus"]
             tree = ast.parse((ROOT / f"plugins.{version}/maoyanrankplus/__init__.py").read_text())
